@@ -24,6 +24,13 @@
       .vocab-flip__meaning { font-size: 1.1rem; font-weight: 700; }
       @media (prefers-reduced-motion: reduce) { .vocab-flip__inner { transition: none; } }
     </style>
+    <style id="ngebut-drill-css">
+      .drill-dir-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; }
+      .drill-dir { appearance: none; font: inherit; color: inherit; text-align: left; cursor: pointer; width: 100%; border-radius: 22px; padding: 18px; }
+      .drill-dir:hover { transform: translateY(-2px); }
+      .drill-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 14px; }
+      @media (prefers-reduced-motion: reduce) { .drill-dir:hover { transform: none; } }
+    </style>
   </head>
   <body>
     <div class="app-bg" aria-hidden="true">
@@ -1796,8 +1803,292 @@
       const bottomNav = document.getElementById("bottomNav")
 
       const initialProgress = loadProgressState()
+      // ===== Latihan Kosakata (drill) — tersimpan di perangkat, kunci = level|kanji|bacaan =====
+      const DRILL_STORAGE_KEY = "nj_vocab_drill_v1"
+      const DRILL_SESSION_SIZE = 10
+      const DRILL_MIN_FOR_WEAK = 5
+      // indeks = nomor kotak (1..4): jeda hari sebelum kata dianggap "jatuh tempo" lagi
+      const DRILL_INTERVAL_DAYS = [0, 0, 1, 3, 7]
+      const DRILL_DIRECTIONS = [
+        { key: "k2r", label: "Kanji → Bacaan", hint: "Lihat kanji, pilih cara bacanya (seperti soal 漢字読み)" },
+        { key: "r2k", label: "Bacaan → Kanji", hint: "Lihat bacaan, pilih tulisan kanjinya (seperti soal 表記)" },
+        { key: "k2m", label: "Kanji → Arti", hint: "Lihat kata, pilih artinya" },
+        { key: "m2k", label: "Arti → Kanji", hint: "Lihat arti, pilih kata Jepangnya" }
+      ]
+      const DRILL_KANJI_RE = /[\u4e00-\u9fff々]/
+
+      function loadDrillStore() {
+        try {
+          const raw = localStorage.getItem(DRILL_STORAGE_KEY)
+          if (!raw) return {}
+          const parsed = JSON.parse(raw)
+          return parsed && typeof parsed === "object" && parsed.items && typeof parsed.items === "object" ? parsed.items : {}
+        } catch (e) {
+          return {}
+        }
+      }
+
+      function saveDrillStore() {
+        try {
+          localStorage.setItem(DRILL_STORAGE_KEY, JSON.stringify({ version: 1, items: state.drillStore }))
+        } catch (e) { /* abaikan: penyimpanan bisa diblokir */ }
+      }
+
+      function drillWordKey(levelKey, item) {
+        return `${levelKey}|${item.kanji}|${item.kana}`
+      }
+
+      function itemHasKanji(item) {
+        return DRILL_KANJI_RE.test(item.kanji)
+      }
+
+      let drillHomophones = null
+      function kanaIsAmbiguous(item) {
+        if (!drillHomophones) {
+          drillHomophones = {}
+          Object.values(levels).forEach((lv) => {
+            lv.vocab.forEach((v) => {
+              if (!drillHomophones[v.kana]) drillHomophones[v.kana] = new Set()
+              drillHomophones[v.kana].add(v.kanji)
+            })
+          })
+        }
+        const set = drillHomophones[item.kana]
+        return Boolean(set && set.size > 1)
+      }
+
+      function meaningTokens(item) {
+        return String(item.meaning || "")
+          .split(";")
+          .map((t) => t.replace(/\(.*?\)/g, "").trim().toLowerCase())
+          .filter(Boolean)
+      }
+
+      function dirEligible(dirKey, item) {
+        if (dirKey === "k2r") return itemHasKanji(item)
+        if (dirKey === "r2k") return itemHasKanji(item) && !kanaIsAmbiguous(item)
+        return Boolean(item.meaning)
+      }
+
+      function drillRecord(levelKey, item, dirKey) {
+        const word = state.drillStore[drillWordKey(levelKey, item)]
+        return (word && word[dirKey]) || null
+      }
+
+      function drillDirStats(levelKey, dirKey) {
+        let ok = 0
+        let ng = 0
+        levels[levelKey].vocab.forEach((item) => {
+          const rec = drillRecord(levelKey, item, dirKey)
+          if (rec) {
+            ok += Number(rec.ok) || 0
+            ng += Number(rec.ng) || 0
+          }
+        })
+        return { ok, ng, total: ok + ng }
+      }
+
+      function weakestDirection(levelKey) {
+        let worst = null
+        DRILL_DIRECTIONS.forEach((dir) => {
+          const st = drillDirStats(levelKey, dir.key)
+          if (st.total < DRILL_MIN_FOR_WEAK) return
+          const rate = st.ng / st.total
+          if (!worst || rate > worst.rate) worst = { key: dir.key, label: dir.label, rate, pct: Math.round(rate * 100), total: st.total }
+        })
+        return worst && worst.rate > 0 ? worst : null
+      }
+
+      // Skor prioritas: makin tinggi makin perlu diulang.
+      // Dipengaruhi: kotak hafalan, tingkat salah kata itu, tingkat salah arahnya, dan apakah sudah jatuh tempo.
+      function drillScore(rec, dirFail) {
+        if (!rec) return 3 + dirFail * 2
+        const total = (Number(rec.ok) || 0) + (Number(rec.ng) || 0)
+        const failRate = total ? (Number(rec.ng) || 0) / total : 0
+        const box = Math.min(4, Math.max(1, Number(rec.box) || 1))
+        const intervalMs = DRILL_INTERVAL_DAYS[box] * 86400000
+        const due = !intervalMs || Date.now() - (Number(rec.last) || 0) >= intervalMs
+        let s = (5 - box) * 1.5 + failRate * 3 + dirFail * 2
+        if (!due) s -= 4
+        return s
+      }
+
+      function applyDrillResult(levelKey, item, dirKey, isCorrect) {
+        const key = drillWordKey(levelKey, item)
+        if (!state.drillStore[key] || typeof state.drillStore[key] !== "object") state.drillStore[key] = {}
+        const word = state.drillStore[key]
+        const rec = word[dirKey] || { box: 1, ok: 0, ng: 0, last: 0 }
+        const from = Math.min(4, Math.max(1, Number(rec.box) || 1))
+        rec.box = isCorrect ? Math.min(4, from + 1) : 1
+        if (isCorrect) rec.ok = (Number(rec.ok) || 0) + 1
+        else rec.ng = (Number(rec.ng) || 0) + 1
+        rec.last = Date.now()
+        word[dirKey] = rec
+        saveDrillStore()
+        return { from, to: rec.box }
+      }
+
+      function vocabStatusOf(levelKey, item) {
+        const word = state.drillStore[drillWordKey(levelKey, item)] || {}
+        const dirs = DRILL_DIRECTIONS.filter((d) => dirEligible(d.key, item))
+        const attempted = dirs.filter((d) => word[d.key] && (Number(word[d.key].ok) || 0) + (Number(word[d.key].ng) || 0) > 0)
+        const mastered = dirs.length > 0 && dirs.every((d) => (Number(word[d.key]?.box) || 0) >= 3)
+        return { seen: attempted.length > 0, mastered }
+      }
+
+      function pickDrillItems(levelKey, dirKey, size) {
+        const vocab = levels[levelKey].vocab
+        const dirFail = {}
+        DRILL_DIRECTIONS.forEach((d) => {
+          const st = drillDirStats(levelKey, d.key)
+          dirFail[d.key] = st.total ? st.ng / st.total : 0.3
+        })
+        const rows = []
+        vocab.forEach((item) => {
+          const dirs = dirKey === "priority" ? DRILL_DIRECTIONS.map((d) => d.key) : [dirKey]
+          let best = null
+          dirs.forEach((dk) => {
+            if (!dirEligible(dk, item)) return
+            const s = drillScore(drillRecord(levelKey, item, dk), dirFail[dk]) + Math.random() * 0.8
+            if (!best || s > best.s) best = { item, dirKey: dk, s }
+          })
+          if (best) rows.push(best)
+        })
+        rows.sort((a, b) => b.s - a.s)
+        return rows.slice(0, size)
+      }
+
+      function drillWordClass(v) {
+        if (/い$/.test(v.kana)) return "i"
+        if (/[うくぐすつぬぶむる]$/.test(v.kana)) return "v"
+        return "n"
+      }
+
+      function buildDrillQuestion(levelKey, item, dirKey) {
+        const lenOf = (s) => Array.from(String(s)).length
+        const textOf = (v) => (dirKey === "k2r" ? v.kana : dirKey === "k2m" ? v.meaning : v.kanji)
+        const correctText = textOf(item)
+        const correctTokens = meaningTokens(item)
+        const usable = (v) => {
+          if (v === item || v.kanji === item.kanji) return false
+          if (dirKey === "k2r" || dirKey === "r2k") { if (v.kana === item.kana) return false }
+          if (dirKey === "k2m" || dirKey === "m2k") {
+            if (!v.meaning) return false
+            if (meaningTokens(v).some((t) => correctTokens.includes(t))) return false
+          }
+          return Boolean(textOf(v))
+        }
+        const score = (v) => {
+          let s = Math.random() * 1.5
+          if (dirKey === "k2r") {
+            s -= Math.abs(lenOf(v.kana) - lenOf(item.kana)) * 1.2
+            if (v.kana.slice(-1) === item.kana.slice(-1)) s += 1.5
+            if (v.kana.charAt(0) === item.kana.charAt(0)) s += 1
+          } else if (dirKey === "r2k" || dirKey === "m2k") {
+            s -= Math.abs(lenOf(v.kanji) - lenOf(item.kanji))
+            if (Array.from(v.kanji).some((c) => DRILL_KANJI_RE.test(c) && item.kanji.includes(c))) s += 2
+            if (itemHasKanji(v) === itemHasKanji(item)) s += 1
+            if (dirKey === "m2k" && drillWordClass(v) === drillWordClass(item)) s += 1.5
+          } else if (drillWordClass(v) === drillWordClass(item)) {
+            s += 2
+          }
+          return s
+        }
+        const picked = []
+        const seen = new Set([correctText])
+        const take = (pool) => {
+          pool
+            .filter(usable)
+            .map((v) => ({ v, s: score(v) }))
+            .sort((a, b) => b.s - a.s)
+            .forEach(({ v }) => {
+              const t = textOf(v)
+              if (picked.length >= 3 || seen.has(t)) return
+              seen.add(t)
+              picked.push(v)
+            })
+        }
+        take(levels[levelKey].vocab)
+        if (picked.length < 3) {
+          Object.keys(levels).filter((k) => k !== levelKey).forEach((k) => take(levels[k].vocab))
+        }
+        const letters = ["A", "B", "C", "D"]
+        const options = shuffle([{ text: correctText, correct: true }, ...picked.map((v) => ({ text: textOf(v), correct: false }))])
+          .map((o, i) => ({ id: letters[i], text: o.text, correct: o.correct }))
+        const prompts = {
+          k2r: [item.kanji, "Bagaimana cara membacanya?"],
+          r2k: [item.kana, "Tulisan kanji (atau kata) yang tepat?"],
+          k2m: [item.kanji, "Apa artinya?"],
+          m2k: [item.meaning, "Kata Jepang yang tepat?"]
+        }
+        return {
+          item,
+          dirKey,
+          levelKey,
+          promptMain: prompts[dirKey][0],
+          promptSub: prompts[dirKey][1],
+          options,
+          correctId: options.find((o) => o.correct).id,
+          correctText
+        }
+      }
+
+      function startDrill(dirKey) {
+        const levelKey = state.levelKey
+        const rows = pickDrillItems(levelKey, dirKey, DRILL_SESSION_SIZE)
+        if (!rows.length) return
+        state.drill = {
+          phase: "session",
+          levelKey,
+          dirKey,
+          questions: rows.map((r) => buildDrillQuestion(levelKey, r.item, r.dirKey)),
+          index: 0,
+          correct: 0,
+          missed: [],
+          perDir: {},
+          feedback: null
+        }
+        render()
+      }
+
+      function onDrillAnswer(optionId) {
+        const d = state.drill
+        if (!d || d.phase !== "session" || d.feedback) return
+        const q = d.questions[d.index]
+        if (!q || !q.options.some((o) => o.id === optionId)) return
+        const isCorrect = optionId === q.correctId
+        const change = applyDrillResult(d.levelKey, q.item, q.dirKey, isCorrect)
+        d.feedback = { selectedId: optionId, isCorrect, change }
+        if (isCorrect) d.correct += 1
+        else d.missed.push(q)
+        const pd = d.perDir[q.dirKey] || { ok: 0, ng: 0 }
+        if (isCorrect) pd.ok += 1
+        else pd.ng += 1
+        d.perDir[q.dirKey] = pd
+        render()
+      }
+
+      function nextDrill() {
+        const d = state.drill
+        if (!d || d.phase !== "session" || !d.feedback) return
+        d.index += 1
+        d.feedback = null
+        if (d.index >= d.questions.length) d.phase = "summary"
+        render()
+      }
+
+      function resetDrillForLevel(levelKey) {
+        Object.keys(state.drillStore).forEach((k) => {
+          if (k.indexOf(`${levelKey}|`) === 0) delete state.drillStore[k]
+        })
+        saveDrillStore()
+      }
+
       const state = {
         furigana: loadFuriganaPref(),
+        vocabMode: "cards",
+        drill: null,
+        drillStore: loadDrillStore(),
         screen: "home",
         levelKey: "n5",
         mode: "normal",
@@ -2371,27 +2662,220 @@
         `
       }
 
+      function vocabModeToggleHtml() {
+        const chip = (mode, label) => `<button class="filter-chip ${state.vocabMode === mode ? "is-active" : ""}" data-action="vocab-mode" data-mode="${mode}" aria-pressed="${state.vocabMode === mode ? "true" : "false"}">${label}</button>`
+        return `
+          <section class="surface-card">
+            <div class="filter-row">${chip("cards", "Kartu")}${chip("drill", "Latihan")}</div>
+          </section>
+        `
+      }
+
+      function renderVocabDrill() {
+        const d = state.drill
+        if (d && d.phase === "session") { renderDrillSession(); return }
+        if (d && d.phase === "summary") { renderDrillSummary(); return }
+        renderDrillMenu()
+      }
+
+      function renderDrillMenu() {
+        const lv = currentLevel()
+        const levelChips = Object.entries(levels).map(([key, level]) => `
+          <button class="filter-chip ${key === state.levelKey ? "is-active" : ""}" data-action="pick-level" data-level="${key}">${level.label}</button>
+        `).join("")
+        const dirCards = DRILL_DIRECTIONS.map((dir) => {
+          const eligible = lv.vocab.filter((v) => dirEligible(dir.key, v)).length
+          const st = drillDirStats(state.levelKey, dir.key)
+          const acc = st.total ? `${Math.round((st.ok / st.total) * 100)}% benar · ${st.total} jawaban` : "Belum dicoba"
+          return `
+            <button class="insight-card drill-dir" data-action="drill-start" data-dir="${dir.key}">
+              <p class="metric-card__label">${dir.label}</p>
+              <p class="summary-card__value">${acc}</p>
+              <p class="insight-card__note">${dir.hint}. ${eligible} kata tersedia.</p>
+            </button>
+          `
+        }).join("")
+        const weak = weakestDirection(state.levelKey)
+        const weakHtml = weak
+          ? `<p class="section-note"><strong>Arah terlemahmu: ${weak.label}</strong> (${weak.pct}% salah dari ${weak.total} jawaban). Review Prioritas akan mengutamakan arah ini.</p>`
+          : `<p class="section-note">Jawab minimal ${DRILL_MIN_FOR_WEAK} soal di satu arah untuk melihat arah terlemahmu.</p>`
+
+        app.innerHTML = `
+          ${vocabModeToggleHtml()}
+          <section class="surface-card">
+            <div class="surface-card__header">
+              <div>
+                <p class="section-caption">Latihan Kosakata</p>
+                <h2 class="section-title">${lv.label} · uji dari berbagai arah</h2>
+                <p class="section-note">Satu sesi berisi ${DRILL_SESSION_SIZE} kata. Jawabanmu dicatat per kata per arah di perangkat ini, jadi kata dan arah yang sering salah muncul lebih sering.</p>
+              </div>
+              <div class="filter-row">${levelChips}</div>
+            </div>
+            ${weakHtml}
+            <div class="drill-actions">
+              <button class="button button--primary" data-action="drill-start" data-dir="priority">Review Prioritas</button>
+            </div>
+          </section>
+
+          <section class="drill-dir-grid">${dirCards}</section>
+
+          <section class="surface-card">
+            <div class="surface-card__header">
+              <div>
+                <p class="section-caption">Cara kerja</p>
+                <h2 class="section-title">Kotak hafalan 1–4</h2>
+                <p class="section-note">Tiap kata punya kotak per arah. Jawaban benar menaikkan kotak (muncul lebih jarang), jawaban salah mengembalikannya ke kotak 1 (muncul lebih sering). Review Prioritas memilih kata dari kotak rendah, yang sering salah, dan dari arah yang paling lemah. Catatan hanya tersimpan di perangkat ini.</p>
+              </div>
+            </div>
+            <div class="drill-actions">
+              <button class="button button--ghost" data-action="drill-reset">Reset catatan latihan ${lv.label}</button>
+            </div>
+          </section>
+        `
+      }
+
+      function renderDrillSession() {
+        const d = state.drill
+        const q = d.questions[d.index]
+        const fb = d.feedback
+        const total = d.questions.length
+        const dirLabel = DRILL_DIRECTIONS.find((x) => x.key === q.dirKey).label
+        const percent = Math.round(((d.index + (fb ? 1 : 0)) / total) * 100)
+
+        const optionsHtml = q.options.map((opt, i) => {
+          const classes = [optionClassByIndex(i)]
+          if (fb && opt.id === q.correctId) classes.push("is-correct")
+          else if (fb && opt.id === fb.selectedId) classes.push("is-wrong")
+          return `
+            <button class="${classes.join(" ")}" data-action="drill-answer" data-option-id="${opt.id}" ${fb ? "disabled" : ""}>
+              <div class="answer-btn__row">
+                <div><p class="answer-btn__label">${escapeHtml(opt.text)}</p></div>
+                <span class="answer-btn__tag" aria-hidden="true">${opt.id}</span>
+              </div>
+            </button>
+          `
+        }).join("")
+
+        const feedbackHtml = fb ? `
+          <section class="feedback-panel">
+            <div class="feedback-panel__top">
+              <div class="feedback-panel__icon" aria-hidden="true">${fb.isCorrect ? "✓" : "!"}</div>
+              <div class="feedback-panel__body">
+                <h3 class="feedback-panel__title">${fb.isCorrect ? "Jawaban benar" : "Belum tepat"}</h3>
+                <p class="feedback-panel__text">${fb.isCorrect ? "" : `Jawaban yang benar: <strong>${escapeHtml(q.correctText)}</strong>. `}Kotak ${fb.change.from} → ${fb.change.to} untuk arah ini.</p>
+              </div>
+            </div>
+            <article class="surface-card explanation-card">
+              <dl class="explanation-grid">
+                <div class="explanation-row"><dt>Kata</dt><dd><strong>${escapeHtml(q.item.kanji)}</strong></dd></div>
+                <div class="explanation-row"><dt>Bacaan</dt><dd>${escapeHtml(q.item.kana)}</dd></div>
+                <div class="explanation-row"><dt>Arti</dt><dd>${escapeHtml(q.item.meaning || "—")}</dd></div>
+              </dl>
+            </article>
+            <div class="feedback-panel__actions">
+              <button class="button button--primary" data-action="drill-next">${d.index + 1 >= total ? "Lihat Hasil" : "Lanjut"}</button>
+              <button class="button button--ghost" data-action="drill-exit">Keluar</button>
+            </div>
+          </section>
+        ` : ""
+
+        app.innerHTML = `
+          ${vocabModeToggleHtml()}
+          <section class="question-shell">
+            <article class="surface-card">
+              <div class="panel-head">
+                <div>
+                  <p class="section-caption">Latihan Kosakata · ${currentLevel().label}</p>
+                  <h2 class="panel-title">${d.dirKey === "priority" ? "Review Prioritas" : dirLabel}</h2>
+                </div>
+                <div class="chip-row">
+                  <span class="chip">Soal ${d.index + 1}/${total}</span>
+                  <span class="chip">Benar ${formatNumber(d.correct)}</span>
+                  ${d.dirKey === "priority" ? `<span class="chip">${dirLabel}</span>` : ""}
+                </div>
+              </div>
+              ${progressBarHtml(percent, `${percent}% selesai`, `${formatNumber(d.correct)} benar sementara`)}
+            </article>
+
+            <article class="surface-card quiz-prompt">
+              <div class="prompt-display">
+                <p class="prompt-display__primary">${escapeHtml(q.promptMain)}</p>
+              </div>
+              <div class="question-copy">
+                <p class="question-copy__sub">${escapeHtml(q.promptSub)}</p>
+              </div>
+            </article>
+
+            <section class="option-grid">${optionsHtml}</section>
+            ${feedbackHtml}
+          </section>
+        `
+      }
+
+      function renderDrillSummary() {
+        const d = state.drill
+        const total = d.questions.length
+        const pct = total ? Math.round((d.correct / total) * 100) : 0
+        const perDirHtml = DRILL_DIRECTIONS.filter((x) => d.perDir[x.key]).map((x) => {
+          const p = d.perDir[x.key]
+          return `<div class="explanation-row"><dt>${x.label}</dt><dd>${p.ok} benar · ${p.ng} salah</dd></div>`
+        }).join("")
+        const missedHtml = d.missed.length
+          ? d.missed.map((m) => `<div class="explanation-row"><dt>${escapeHtml(m.item.kanji)}${m.item.kanji !== m.item.kana ? ` (${escapeHtml(m.item.kana)})` : ""}</dt><dd>${escapeHtml(m.item.meaning || "—")}</dd></div>`).join("")
+          : `<div class="explanation-row"><dt>Tidak ada</dt><dd>Semua jawaban benar di sesi ini.</dd></div>`
+        const weak = weakestDirection(d.levelKey)
+
+        app.innerHTML = `
+          ${vocabModeToggleHtml()}
+          <section class="surface-card">
+            <div class="surface-card__header">
+              <div>
+                <p class="section-caption">Hasil Latihan · ${currentLevel().label}</p>
+                <h2 class="section-title">${d.correct} dari ${total} benar (${pct}%)</h2>
+                ${weak ? `<p class="section-note">Arah terlemahmu saat ini: <strong>${weak.label}</strong> (${weak.pct}% salah dari ${weak.total} jawaban).</p>` : ""}
+              </div>
+            </div>
+            <dl class="explanation-grid">${perDirHtml}</dl>
+          </section>
+          <section class="surface-card">
+            <div class="surface-card__header">
+              <div>
+                <p class="section-caption">Perlu diulang</p>
+                <h2 class="section-title">Kata yang salah</h2>
+              </div>
+            </div>
+            <dl class="explanation-grid">${missedHtml}</dl>
+            <div class="drill-actions">
+              <button class="button button--primary" data-action="drill-start" data-dir="${d.dirKey}">Latihan lagi</button>
+              <button class="button button--secondary" data-action="drill-start" data-dir="priority">Review Prioritas</button>
+              <button class="button button--ghost" data-action="drill-exit">Kembali ke menu</button>
+            </div>
+          </section>
+        `
+      }
+
       function renderVocabulary() {
+        if (state.vocabMode === "drill") {
+          renderVocabDrill()
+          return
+        }
         const activeLevel = currentLevel()
         const stats = levelStats(activeLevel)
         const vocabTotal = activeLevel.vocab.length
         let masteredCount = 0
         let seenCount = 0
         for (let i = 0; i < vocabTotal; i += 1) {
-          const key = `${state.levelKey}:${i}`
-          const entry = state.vocabProgress?.[key]
-          if (!entry || typeof entry !== "object") continue
-          if ((entry.seen ?? 0) > 0) seenCount += 1
-          if (entry.mastered) masteredCount += 1
+          const vs = vocabStatusOf(state.levelKey, activeLevel.vocab[i])
+          if (vs.seen) seenCount += 1
+          if (vs.mastered) masteredCount += 1
         }
 
         const vocabCards = activeLevel.vocab
           .map((item, index) => {
-            const key = `${state.levelKey}:${index}`
-            const entry = state.vocabProgress?.[key]
-            const isSeen = (entry?.seen ?? 0) > 0
-            const statusLabel = entry?.mastered ? "Mastered" : isSeen ? "Learning" : "New"
-            const statusClass = entry?.mastered ? "status-pill--success" : isSeen ? "status-pill--info" : "status-pill--warning"
+            const vs = vocabStatusOf(state.levelKey, item)
+            const isSeen = vs.seen
+            const statusLabel = vs.mastered ? "Mastered" : isSeen ? "Learning" : "New"
+            const statusClass = vs.mastered ? "status-pill--success" : isSeen ? "status-pill--info" : "status-pill--warning"
             const front = `
                 <div class="vocab-card__top">
                   <span class="badge vocab-card__badge">#${index + 1}</span>
@@ -2421,6 +2905,7 @@
           .join("")
 
         app.innerHTML = `
+          ${vocabModeToggleHtml()}
           <section class="surface-card">
             <div class="surface-card__header">
               <div>
@@ -2438,8 +2923,8 @@
             </div>
             <div class="kpi-grid">
               ${metricCardHtml("Vocabulary", formatNumber(stats.vocabCount), "Koleksi kata utama untuk level aktif.")}
-              ${metricCardHtml("Vocab Mastered", `${formatNumber(masteredCount)}/${formatNumber(vocabTotal)}`, "Kata yang sudah kamu jawab benar beberapa kali di quiz.")}
-              ${metricCardHtml("Vocab Seen", `${formatNumber(seenCount)}/${formatNumber(vocabTotal)}`, "Kata yang sudah pernah muncul di quiz (benar atau salah).")}
+              ${metricCardHtml("Vocab Mastered", `${formatNumber(masteredCount)}/${formatNumber(vocabTotal)}`, "Kata yang sudah kuat di semua arah Latihan Kosakata (kotak 3 ke atas).")}
+              ${metricCardHtml("Vocab Seen", `${formatNumber(seenCount)}/${formatNumber(vocabTotal)}`, "Kata yang sudah pernah dicoba di Latihan Kosakata.")}
               ${metricCardHtml("Particle Bank", formatNumber(stats.particleCount), "Bank latihan partikel untuk memperkuat konteks kalimat.")}
               ${metricCardHtml("Pattern Bank", formatNumber(stats.patternCount), "Pola bunpou yang bisa diulang berkali-kali.")}
               ${metricCardHtml("Dokai", formatNumber(stats.readingCount), "Latihan reading comprehension singkat untuk membangun endurance.")}
@@ -3037,7 +3522,50 @@
           const key = el.getAttribute("data-level")
           if (!key || !levels[key]) return
           state.levelKey = key
+          state.drill = null
           render()
+          return
+        }
+
+        if (action === "vocab-mode") {
+          const mode = el.getAttribute("data-mode")
+          if (mode !== "cards" && mode !== "drill") return
+          state.vocabMode = mode
+          state.drill = null
+          render()
+          return
+        }
+
+        if (action === "drill-start") {
+          const dir = el.getAttribute("data-dir")
+          if (dir !== "priority" && !DRILL_DIRECTIONS.some((x) => x.key === dir)) return
+          startDrill(dir)
+          return
+        }
+
+        if (action === "drill-answer") {
+          const optionId = el.getAttribute("data-option-id")
+          if (optionId) onDrillAnswer(optionId)
+          return
+        }
+
+        if (action === "drill-next") {
+          nextDrill()
+          return
+        }
+
+        if (action === "drill-exit") {
+          state.drill = null
+          render()
+          return
+        }
+
+        if (action === "drill-reset") {
+          if (window.confirm(`Hapus semua catatan Latihan Kosakata untuk ${currentLevel().label}? Ini tidak bisa dibatalkan.`)) {
+            resetDrillForLevel(state.levelKey)
+            state.drill = null
+            render()
+          }
           return
         }
 
