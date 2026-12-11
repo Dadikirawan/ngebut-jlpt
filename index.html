@@ -14,15 +14,17 @@
       ruby rt { font-size: 0.5em; font-weight: 400; letter-spacing: 0; }
       .furi-toggle { cursor: pointer; border: none; font: inherit; }
       .furi-toggle.is-on { font-weight: 700; }
-      .vocab-flip { perspective: 900px; cursor: pointer; }
+      .vocab-flip { cursor: pointer; }
       .vocab-flip:focus-visible { outline: 2px solid currentColor; outline-offset: 3px; border-radius: 24px; }
-      .vocab-flip__inner { display: grid; transition: transform 0.45s ease; transform-style: preserve-3d; }
-      .vocab-flip.is-flipped .vocab-flip__inner { transform: rotateY(180deg); }
-      .vocab-flip__face { grid-area: 1 / 1; backface-visibility: hidden; -webkit-backface-visibility: hidden; }
-      .vocab-flip__back { transform: rotateY(180deg); }
+      /* Flip tanpa 3D: dua sisi bertumpuk, ditukar dengan fade (tanpa lapisan GPU per kartu) */
+      .vocab-flip__inner { display: grid; }
+      .vocab-flip__face { grid-area: 1 / 1; transition: opacity 0.18s ease, visibility 0.18s; }
+      .vocab-flip__back { opacity: 0; visibility: hidden; }
+      .vocab-flip.is-flipped .vocab-flip__front { opacity: 0; visibility: hidden; }
+      .vocab-flip.is-flipped .vocab-flip__back { opacity: 1; visibility: visible; }
       .vocab-flip__hint { font-size: 0.75rem; opacity: 0.6; }
       .vocab-flip__meaning { font-size: 1.1rem; font-weight: 700; }
-      @media (prefers-reduced-motion: reduce) { .vocab-flip__inner { transition: none; } }
+      @media (prefers-reduced-motion: reduce) { .vocab-flip__face { transition: none; } }
     </style>
     <style id="ngebut-drill-css">
       .drill-dir-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; }
@@ -30,6 +32,31 @@
       .drill-dir:hover { transform: translateY(-2px); }
       .drill-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 14px; }
       @media (prefers-reduced-motion: reduce) { .drill-dir:hover { transform: none; } }
+    </style>
+    <style id="ngebut-perf-css">
+      /* Performa HP: hentikan animasi latar yang berjalan terus dan kurangi efek kaca buram (backdrop-filter).
+         Latar sudah berupa bola buram yang lembut, jadi tampilannya hampir sama tetapi jauh lebih ringan. */
+      .app-bg__orb { animation: none; }
+      .app-frame,
+      .sidebar-card,
+      .screen-banner,
+      .surface-card,
+      .hero-panel,
+      .question-shell,
+      .review-card,
+      .result-panel,
+      .progress-panel,
+      .timeline-card,
+      .level-card,
+      .vocab-card,
+      .achievement-card,
+      .metric-card,
+      .insight-card,
+      .summary-card,
+      .empty-state,
+      .feedback-panel { -webkit-backdrop-filter: none; backdrop-filter: none; }
+      .bottom-nav { -webkit-backdrop-filter: none; backdrop-filter: none; background: rgba(255, 255, 255, 0.94); }
+      @media (pointer: coarse) { .roadmap-item.is-current .roadmap-progress__fill { animation: none; } }
     </style>
   </head>
   <body>
